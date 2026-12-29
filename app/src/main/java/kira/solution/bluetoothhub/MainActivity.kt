@@ -20,8 +20,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.HorizontalDivider
@@ -30,6 +30,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -37,8 +38,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.lifecycleScope
 import kira.solution.bluetoothhub.bluetooth.BluetoothDeviceInfo
+import kira.solution.bluetoothhub.data.SelectedBluetoothDevice
+import kira.solution.bluetoothhub.data.SelectedDeviceRepository
 import kira.solution.bluetoothhub.service.BluetoothHubService
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
 
@@ -47,6 +53,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private var hubService by mutableStateOf<BluetoothHubService?>(null)
+    private lateinit var selectedDeviceRepository: SelectedDeviceRepository
+    private var selectedDevice by mutableStateOf<SelectedBluetoothDevice?>(null)
     private var isServiceBound = false
     private var activityStarted = false
 
@@ -77,14 +85,27 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        selectedDeviceRepository = SelectedDeviceRepository(applicationContext)
+        lifecycleScope.launch {
+            selectedDeviceRepository.selectedDevice.collect { device ->
+                selectedDevice = device
+            }
+        }
+
         setContent {
             MaterialTheme {
                 BluetoothMonitorScreen(
                     service = hubService,
                     startupMessage = startupStatus.value,
+                    selectedDevice = selectedDevice,
                     onStartService = { requestPermissionsAndStartService() },
                     onStopService = { stopHubService() },
                     onRefresh = { callback -> refreshDevices(callback) },
+                    onSelectDevice = { device ->
+                        lifecycleScope.launch {
+                            selectedDeviceRepository.selectDevice(device)
+                        }
+                    },
                     onDisconnect = { hubService?.requestSonyDisconnect() }
                 )
             }
@@ -232,7 +253,10 @@ class MainActivity : ComponentActivity() {
 
         service.loadDevices { result ->
             runOnUiThread {
-                onResult(result)
+                lifecycleScope.launch {
+                    selectedDeviceRepository.reconcileDevices(result)
+                    onResult(result.filter { it.isAudioDevice })
+                }
             }
         }
     }
@@ -242,9 +266,11 @@ class MainActivity : ComponentActivity() {
 private fun BluetoothMonitorScreen(
     service: BluetoothHubService?,
     startupMessage: String,
+    selectedDevice: SelectedBluetoothDevice?,
     onStartService: () -> Unit,
     onStopService: () -> Unit,
     onRefresh: ((List<BluetoothDeviceInfo>) -> Unit) -> Unit,
+    onSelectDevice: (BluetoothDeviceInfo) -> Unit,
     onDisconnect: () -> Unit
 ) {
     var devices by remember {
@@ -255,10 +281,25 @@ private fun BluetoothMonitorScreen(
         mutableStateOf("Ready")
     }
 
+    LaunchedEffect(service) {
+        if (service != null) {
+            bluetoothStatus = "Loading paired audio devices..."
+            onRefresh { result ->
+                devices = result
+                bluetoothStatus = if (result.isEmpty()) {
+                    "No paired audio devices found or Bluetooth unavailable"
+                } else {
+                    "Found ${result.size} paired audio devices"
+                }
+            }
+        }
+    }
+
     Scaffold { padding ->
         Column(
             modifier = Modifier
                 .fillMaxSize()
+                .verticalScroll(rememberScrollState())
                 .padding(padding)
                 .padding(20.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -302,6 +343,45 @@ private fun BluetoothMonitorScreen(
             HorizontalDivider()
 
             Text(
+                text = "Global Selected Device",
+                style = MaterialTheme.typography.titleLarge
+            )
+
+            Card(
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp)
+                ) {
+                    if (selectedDevice == null) {
+                        Text("No device selected")
+                        Text(
+                            "Select a paired audio device below. WH-XB700 will be " +
+                                "selected automatically when found on first migration."
+                        )
+                    } else {
+                        Text(
+                            selectedDevice.name,
+                            style = MaterialTheme.typography.titleMedium
+                        )
+                        Text("Selected on this phone")
+                        if (devices.none {
+                                it.address.equals(selectedDevice.address, ignoreCase = true)
+                            }
+                        ) {
+                            Text("Saved device is not currently in the paired audio-device list.")
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "M7.1 stores the selection on Android. Windows switching still " +
+                            "uses WH-XB700 until the M7.2 API integration.",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+            }
+
+            Text(
                 text = "Bluetooth Controls",
                 style = MaterialTheme.typography.titleLarge
             )
@@ -329,21 +409,20 @@ private fun BluetoothMonitorScreen(
                 onClick = onDisconnect,
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Text("Disconnect Sony WH-XB700")
+                Text("Disconnect WH-XB700 (legacy control)")
             }
 
             Spacer(Modifier.height(4.dp))
 
             Text(
-                text = "Paired Devices (${devices.size})",
+                text = "Paired Audio Devices (${devices.size})",
                 style = MaterialTheme.typography.titleMedium
             )
 
-            LazyColumn(
-                modifier = Modifier.weight(1f),
+            Column(
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                items(devices) { device ->
+                devices.forEach { device ->
                     Card(
                         modifier = Modifier.fillMaxWidth()
                     ) {
@@ -365,11 +444,30 @@ private fun BluetoothMonitorScreen(
                                 }"
                             )
 
+                            if (selectedDevice?.address.equals(
+                                    device.address,
+                                    ignoreCase = true
+                                )
+                            ) {
+                                Spacer(Modifier.height(6.dp))
+                                Text(
+                                    "SELECTED DEVICE",
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            } else {
+                                Spacer(Modifier.height(6.dp))
+                                OutlinedButton(
+                                    onClick = { onSelectDevice(device) }
+                                ) {
+                                    Text("Select as active device")
+                                }
+                            }
+
                             if (device.name.contains("WH-XB700", ignoreCase = true)) {
                                 Spacer(Modifier.height(6.dp))
                                 Text(
-                                    "TARGET DEVICE",
-                                    color = MaterialTheme.colorScheme.primary
+                                    "LEGACY WINDOWS TARGET (until M7.2)",
+                                    color = MaterialTheme.colorScheme.secondary
                                 )
                             }
                         }

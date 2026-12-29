@@ -2,6 +2,7 @@ package kira.solution.bluetoothhub.bluetooth
 
 import android.Manifest
 import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothClass
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
 import android.content.Context
@@ -251,7 +252,12 @@ class BluetoothController(
                 address = device.address,
                 bondState = device.bondState,
                 isA2dpConnected = a2dpAddresses.contains(device.address),
-                isHeadsetConnected = headsetAddresses.contains(device.address)
+                isHeadsetConnected = headsetAddresses.contains(device.address),
+                isAudioDevice =
+                    device.bluetoothClass?.majorDeviceClass ==
+                        BluetoothClass.Device.Major.AUDIO_VIDEO ||
+                        a2dpAddresses.contains(device.address) ||
+                        headsetAddresses.contains(device.address)
             )
         }
     }
@@ -339,7 +345,8 @@ class BluetoothController(
                     address = target.address,
                     bondState = target.bondState,
                     isA2dpConnected = a2dpConnected,
-                    isHeadsetConnected = headsetConnected
+                    isHeadsetConnected = headsetConnected,
+                    isAudioDevice = true
                 )
 
                 callback(

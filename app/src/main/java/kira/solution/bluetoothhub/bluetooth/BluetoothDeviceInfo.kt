@@ -5,7 +5,8 @@ data class BluetoothDeviceInfo(
     val address: String,
     val bondState: Int,
     val isA2dpConnected: Boolean,
-    val isHeadsetConnected: Boolean = false
+    val isHeadsetConnected: Boolean = false,
+    val isAudioDevice: Boolean = false
 ) {
     val isConnected: Boolean
         get() = isA2dpConnected || isHeadsetConnected
