@@ -1,0 +1,10 @@
+<resources>
+    <string name="app_name">B Hub</string>
+    <string name="accessibility_service_label">
+    BluetoothHub Automation
+</string>
+
+    <string name="accessibility_service_description">
+    Automates Bluetooth device management when requested by the user.
+</string>
+</resources>
