@@ -5,6 +5,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import kira.solution.bluetoothhub.bluetooth.BluetoothActionRequestResult
 import kira.solution.bluetoothhub.bluetooth.BluetoothStatusResult
 import org.json.JSONObject
 import java.io.BufferedReader
@@ -20,8 +21,26 @@ import java.util.concurrent.atomic.AtomicReference
 class LanHttpServer(
     private val port: Int = 8765,
     private val onStatusChanged: (String) -> Unit = {},
-    private val onDisconnectRequested: () -> Unit = {},
-    private val onConnectRequested: () -> Unit = {},
+    private val onDisconnectRequested:
+        ((BluetoothActionRequestResult) -> Unit) -> Unit = { callback ->
+        callback(
+            BluetoothActionRequestResult(
+                accepted = false,
+                message = "Disconnect callback not configured",
+                httpStatusCode = 503
+            )
+        )
+    },
+    private val onConnectRequested:
+        ((BluetoothActionRequestResult) -> Unit) -> Unit = { callback ->
+        callback(
+            BluetoothActionRequestResult(
+                accepted = false,
+                message = "Connect callback not configured",
+                httpStatusCode = 503
+            )
+        )
+    },
     private val onBluetoothStatusRequested:
         ((BluetoothStatusResult) -> Unit) -> Unit = { callback ->
         callback(
@@ -183,59 +202,15 @@ class LanHttpServer(
             // Disconnect
             method == "POST" &&
                     path == "/api/v1/bluetooth/disconnect" -> {
-
                 Log.d(TAG, "Remote disconnect request received")
-
-                val queued = mainHandler.post {
-                    try {
-                        onDisconnectRequested()
-                    } catch (e: Exception) {
-                        Log.e(TAG, "Disconnect callback failed", e)
-                    }
-                }
-
-                if (queued) {
-                    Triple(
-                        202,
-                        "Accepted",
-                        """{"status":"accepted","message":"Disconnect request queued"}"""
-                    )
-                } else {
-                    Triple(
-                        503,
-                        "Service Unavailable",
-                        """{"error":"Unable to queue request"}"""
-                    )
-                }
+                getBluetoothActionResponse("disconnect", onDisconnectRequested)
             }
 
             // Connect
             method == "POST" &&
                     path == "/api/v1/bluetooth/connect" -> {
-
                 Log.d(TAG, "Remote connect request received")
-
-                val queued = mainHandler.post {
-                    try {
-                        onConnectRequested()
-                    } catch (e: Exception) {
-                        Log.e(TAG, "Connect callback failed", e)
-                    }
-                }
-
-                if (queued) {
-                    Triple(
-                        202,
-                        "Accepted",
-                        """{"status":"accepted","message":"Connect request queued; open Bluetooth Settings from the notification if needed"}"""
-                    )
-                } else {
-                    Triple(
-                        503,
-                        "Service Unavailable",
-                        """{"error":"Unable to queue request"}"""
-                    )
-                }
+                getBluetoothActionResponse("connect", onConnectRequested)
             }
 
             // Bluetooth Status
@@ -285,6 +260,87 @@ class LanHttpServer(
         output.flush()
 
         Log.d(TAG, "Response: $statusCode $statusText")
+    }
+
+    private fun getBluetoothActionResponse(
+        action: String,
+        onRequested: ((BluetoothActionRequestResult) -> Unit) -> Unit
+    ): Triple<Int, String, String> {
+        val latch = CountDownLatch(1)
+        val resultRef = AtomicReference<BluetoothActionRequestResult?>(null)
+        val errorRef = AtomicReference<String?>(null)
+
+        val posted = mainHandler.post {
+            try {
+                onRequested { result ->
+                    resultRef.set(result)
+                    latch.countDown()
+                }
+            } catch (e: Exception) {
+                errorRef.set(e.message ?: "Unknown error")
+                latch.countDown()
+            }
+        }
+
+        if (!posted) {
+            return Triple(
+                503,
+                "Service Unavailable",
+                """{"error":"Unable to queue $action request"}"""
+            )
+        }
+
+        val completed = try {
+            latch.await(8, TimeUnit.SECONDS)
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        }
+
+        if (!completed) {
+            Log.w(TAG, "$action request validation timed out")
+            return Triple(
+                504,
+                "Gateway Timeout",
+                """{"error":"Bluetooth action request validation timeout"}"""
+            )
+        }
+
+        errorRef.get()?.let { error ->
+            return Triple(
+                503,
+                "Service Unavailable",
+                JSONObject().put("error", error).toString()
+            )
+        }
+
+        val result = resultRef.get()
+            ?: return Triple(
+                503,
+                "Service Unavailable",
+                """{"error":"Bluetooth action returned no result"}"""
+            )
+
+        val statusText = when (result.httpStatusCode) {
+            202 -> "Accepted"
+            400 -> "Bad Request"
+            409 -> "Conflict"
+            503 -> "Service Unavailable"
+            504 -> "Gateway Timeout"
+            else -> "Error"
+        }
+
+        val json = JSONObject()
+            .put("status", if (result.accepted) "accepted" else "rejected")
+            .put("message", result.message)
+            .put("selectedDeviceName", result.selectedDeviceName ?: JSONObject.NULL)
+            .put("selectedDeviceAddress", result.selectedDeviceAddress ?: JSONObject.NULL)
+
+        return Triple(
+            result.httpStatusCode,
+            statusText,
+            json.toString()
+        )
     }
 
     private fun getBluetoothStatusResponse():
@@ -361,6 +417,9 @@ class LanHttpServer(
                 "Service Unavailable",
                 JSONObject()
                     .put("available", false)
+                    .put("selected", result?.selected ?: false)
+                    .put("selectedDeviceName", result?.selectedDeviceName ?: JSONObject.NULL)
+                    .put("selectedDeviceAddress", result?.selectedDeviceAddress ?: JSONObject.NULL)
                     .put(
                         "error",
                         result?.error ?: "Bluetooth unavailable"
@@ -374,6 +433,7 @@ class LanHttpServer(
         val connected = device?.isConnected == true
 
         val deviceStatus = when {
+            !result.selected -> "NO_SELECTION"
             device == null -> "NOT_FOUND"
             connected -> "CONNECTED"
             else -> "DISCONNECTED"
@@ -381,8 +441,12 @@ class LanHttpServer(
 
         val json = JSONObject()
             .put("available", true)
+            .put("selected", result.selected)
+            .put("selectedDeviceName", result.selectedDeviceName ?: JSONObject.NULL)
+            .put("selectedDeviceAddress", result.selectedDeviceAddress ?: JSONObject.NULL)
             .put("found", device != null)
             .put("device", device?.name ?: JSONObject.NULL)
+            .put("address", device?.address ?: result.selectedDeviceAddress ?: JSONObject.NULL)
             .put("bonded", device?.bondState == 12)
             .put("bondState", device?.bondStateLabel ?: "NONE")
             .put(
@@ -395,6 +459,7 @@ class LanHttpServer(
             )
             .put("connected", connected)
             .put("status", deviceStatus)
+            .put("error", result.error ?: JSONObject.NULL)
 
         Log.d(
             TAG,

@@ -282,6 +282,27 @@ class BluetoothController(
     }
 
     /**
+     * Returns true when the exact address is paired, false when it is not,
+     * and null when Bluetooth is disabled/unavailable or permission is missing.
+     * This avoids waiting for A2DP/HFP profile proxies just to validate a request.
+     */
+    fun isDeviceBonded(address: String): Boolean? {
+        val normalizedAddress = address.trim()
+        if (!BluetoothAdapter.checkBluetoothAddress(normalizedAddress)) return false
+        if (!hasBluetoothPermission()) return null
+
+        return try {
+            val bluetoothAdapter = adapter ?: return null
+            if (!bluetoothAdapter.isEnabled) return null
+            bluetoothAdapter.bondedDevices.any { device ->
+                device.address.equals(normalizedAddress, ignoreCase = true)
+            }
+        } catch (_: SecurityException) {
+            null
+        }
+    }
+
+    /**
      * Reads connection state for one exact bonded Bluetooth device.
      * The MAC address is the stable identity; the device name is display-only.
      */

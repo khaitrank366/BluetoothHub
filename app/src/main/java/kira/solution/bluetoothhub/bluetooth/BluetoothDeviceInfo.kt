@@ -33,3 +33,11 @@ data class BluetoothStatusResult(
     val selectedDeviceName: String? = null,
     val selectedDeviceAddress: String? = null
 )
+
+data class BluetoothActionRequestResult(
+    val accepted: Boolean,
+    val message: String,
+    val selectedDeviceName: String? = null,
+    val selectedDeviceAddress: String? = null,
+    val httpStatusCode: Int = 202
+)

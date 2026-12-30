@@ -106,7 +106,7 @@ class MainActivity : ComponentActivity() {
                             selectedDeviceRepository.selectDevice(device)
                         }
                     },
-                    onDisconnect = { hubService?.requestSonyDisconnect() }
+                    onDisconnect = { hubService?.requestSelectedDeviceDisconnect() }
                 )
             }
         }

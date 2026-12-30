@@ -23,6 +23,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import kira.solution.bluetoothhub.MainActivity
 import kira.solution.bluetoothhub.R
+import kira.solution.bluetoothhub.bluetooth.BluetoothActionRequestResult
 import kira.solution.bluetoothhub.bluetooth.BluetoothController
 import kira.solution.bluetoothhub.bluetooth.BluetoothStatusResult
 import kira.solution.bluetoothhub.data.SelectedDeviceRepository
@@ -51,6 +52,8 @@ class BluetoothHubService : Service() {
         const val KEY_DISCONNECT_REQUESTED_AT = "disconnect_requested_at"
         const val KEY_CONNECT_REQUESTED = "connect_requested"
         const val KEY_CONNECT_REQUESTED_AT = "connect_requested_at"
+        const val KEY_TARGET_DEVICE_NAME = "target_device_name"
+        const val KEY_TARGET_DEVICE_ADDRESS = "target_device_address"
 
         private const val TAG = "BluetoothHubService"
         private const val CHANNEL_ID = "bluetoothhub_service"
@@ -210,11 +213,11 @@ class BluetoothHubService : Service() {
                         updateForegroundNotification()
                     }
                 },
-                onDisconnectRequested = {
-                    requestSonyDisconnect()
+                onDisconnectRequested = { callback ->
+                    requestSelectedDeviceDisconnect(callback)
                 },
-                onConnectRequested = {
-                    requestSonyConnect()
+                onConnectRequested = { callback ->
+                    requestSelectedDeviceConnect(callback)
                 },
                 onBluetoothStatusRequested = { callback ->
                     getSelectedDeviceStatus(callback)
@@ -292,44 +295,147 @@ class BluetoothHubService : Service() {
         }
     }
 
-    fun requestSonyDisconnect() {
-        val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-
-        prefs.edit()
-            .putBoolean(KEY_CONNECT_REQUESTED, false)
-            .putBoolean(KEY_DISCONNECT_REQUESTED, true)
-            .putLong(KEY_DISCONNECT_REQUESTED_AT, System.currentTimeMillis())
-            .apply()
-
-        Log.d(TAG, "Sony WH-XB700 disconnect requested")
-
-        if (openBluetoothSettingsIfActivityVisible()) {
-            cancelBluetoothSwitchNotification()
-            return
-        }
-
-        postBluetoothSwitchNotification("disconnect")
-        updateForegroundNotification()
+    fun requestSelectedDeviceDisconnect(
+        callback: (BluetoothActionRequestResult) -> Unit = {}
+    ) {
+        requestSelectedDeviceAction("disconnect", callback)
     }
 
-    fun requestSonyConnect() {
-        val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+    fun requestSelectedDeviceConnect(
+        callback: (BluetoothActionRequestResult) -> Unit = {}
+    ) {
+        requestSelectedDeviceAction("connect", callback)
+    }
 
-        prefs.edit()
-            .putBoolean(KEY_DISCONNECT_REQUESTED, false)
-            .putBoolean(KEY_CONNECT_REQUESTED, true)
-            .putLong(KEY_CONNECT_REQUESTED_AT, System.currentTimeMillis())
-            .apply()
+    /**
+     * Resolve the current Global Selected Device and validate that it is still
+     * bonded before publishing an Accessibility request. The selected name and
+     * address are snapshotted with the request so a later UI selection change
+     * cannot redirect an already accepted operation.
+     */
+    private fun requestSelectedDeviceAction(
+        action: String,
+        callback: (BluetoothActionRequestResult) -> Unit
+    ) {
+        serviceScope.launch {
+            val selectedDevice = try {
+                selectedDeviceRepository.selectedDevice.first()
+            } catch (e: Exception) {
+                Log.e(TAG, "Unable to read selected device for $action", e)
+                mainHandler.post {
+                    callback(
+                        BluetoothActionRequestResult(
+                            accepted = false,
+                            message = "Unable to read selected Bluetooth device",
+                            httpStatusCode = 503
+                        )
+                    )
+                }
+                return@launch
+            }
 
-        Log.d(TAG, "Sony WH-XB700 connect requested")
+            if (selectedDevice == null) {
+                mainHandler.post {
+                    callback(
+                        BluetoothActionRequestResult(
+                            accepted = false,
+                            message = "No Bluetooth audio device is selected",
+                            httpStatusCode = 409
+                        )
+                    )
+                }
+                return@launch
+            }
 
-        if (openBluetoothSettingsIfActivityVisible()) {
-            cancelBluetoothSwitchNotification()
-            return
+            when (bluetoothController.isDeviceBonded(selectedDevice.address)) {
+                null -> {
+                    mainHandler.post {
+                        callback(
+                            BluetoothActionRequestResult(
+                                accepted = false,
+                                message = "Bluetooth is disabled, unavailable, or permission is missing",
+                                selectedDeviceName = selectedDevice.name,
+                                selectedDeviceAddress = selectedDevice.address,
+                                httpStatusCode = 503
+                            )
+                        )
+                    }
+                    return@launch
+                }
+
+                false -> {
+                    mainHandler.post {
+                        callback(
+                            BluetoothActionRequestResult(
+                                accepted = false,
+                                message = "Selected device is not currently paired with this phone",
+                                selectedDeviceName = selectedDevice.name,
+                                selectedDeviceAddress = selectedDevice.address,
+                                httpStatusCode = 409
+                            )
+                        )
+                    }
+                    return@launch
+                }
+
+                true -> mainHandler.post {
+                    val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                    val requestedAt = System.currentTimeMillis()
+                    val editor = prefs.edit()
+                        .putString(KEY_TARGET_DEVICE_NAME, selectedDevice.name)
+                        .putString(KEY_TARGET_DEVICE_ADDRESS, selectedDevice.address)
+
+                    when (action) {
+                        "connect" -> editor
+                            .putBoolean(KEY_DISCONNECT_REQUESTED, false)
+                            .putBoolean(KEY_CONNECT_REQUESTED, true)
+                            .putLong(KEY_CONNECT_REQUESTED_AT, requestedAt)
+
+                        "disconnect" -> editor
+                            .putBoolean(KEY_CONNECT_REQUESTED, false)
+                            .putBoolean(KEY_DISCONNECT_REQUESTED, true)
+                            .putLong(KEY_DISCONNECT_REQUESTED_AT, requestedAt)
+
+                        else -> {
+                            callback(
+                                BluetoothActionRequestResult(
+                                    accepted = false,
+                                    message = "Unsupported Bluetooth action",
+                                    httpStatusCode = 400
+                                )
+                            )
+                            return@post
+                        }
+                    }
+
+                    editor.apply()
+
+                    Log.i(
+                        TAG,
+                        "Selected device $action requested: ${selectedDevice.name} " +
+                            "(${selectedDevice.address})"
+                    )
+
+                    if (openBluetoothSettingsIfActivityVisible()) {
+                        cancelBluetoothSwitchNotification()
+                    } else {
+                        postBluetoothSwitchNotification(action, selectedDevice.name)
+                    }
+
+                    updateForegroundNotification()
+
+                    callback(
+                        BluetoothActionRequestResult(
+                            accepted = true,
+                            message = "${action.replaceFirstChar { it.uppercase() }} request queued",
+                            selectedDeviceName = selectedDevice.name,
+                            selectedDeviceAddress = selectedDevice.address,
+                            httpStatusCode = 202
+                        )
+                    )
+                }
+            }
         }
-
-        postBluetoothSwitchNotification("connect")
-        updateForegroundNotification()
     }
 
     private fun openBluetoothSettingsIfActivityVisible(): Boolean {
@@ -386,7 +492,10 @@ class BluetoothHubService : Service() {
         return true
     }
 
-    private fun postBluetoothSwitchNotification(action: String) {
+    private fun postBluetoothSwitchNotification(
+        action: String,
+        deviceName: String
+    ) {
 
         if (!canPostSwitchNotification()) {
             Log.w(TAG, "Cannot post Bluetooth switch notification")
@@ -410,13 +519,13 @@ class BluetoothHubService : Service() {
 
         val message = when (action) {
             "disconnect" ->
-                "Windows wants to disconnect WH-XB700 from Fold3."
+                "BluetoothHub wants to disconnect $deviceName from Fold3."
 
             "connect" ->
-                "Windows wants to connect WH-XB700 to Fold3."
+                "BluetoothHub wants to connect $deviceName to Fold3."
 
             else ->
-                "Bluetooth switching requested."
+                "Bluetooth switching requested for $deviceName."
         }
 
         val notification = NotificationCompat.Builder(
@@ -424,7 +533,7 @@ class BluetoothHubService : Service() {
             SWITCH_CHANNEL_ID
         )
             .setSmallIcon(R.drawable.ic_notification_bluetoothhub)
-            .setContentTitle("BluetoothHub · WH-XB700")
+            .setContentTitle("BluetoothHub · $deviceName")
             .setContentText(message)
             .setColor(Color.BLACK)
             .setStyle(
@@ -470,6 +579,8 @@ class BluetoothHubService : Service() {
             .putBoolean(KEY_AUTO_START_ENABLED, false)
             .putBoolean(KEY_DISCONNECT_REQUESTED, false)
             .putBoolean(KEY_CONNECT_REQUESTED, false)
+            .remove(KEY_TARGET_DEVICE_NAME)
+            .remove(KEY_TARGET_DEVICE_ADDRESS)
             .apply()
 
         cancelBluetoothSwitchNotification()
@@ -509,7 +620,7 @@ class BluetoothHubService : Service() {
             val serviceChannel = NotificationChannel(
                 CHANNEL_ID,
                 "BluetoothHub background service",
-                NotificationManager.IMPORTANCE_LOW
+                NotificationManager.IMPORTANCE_DEFAULT
             ).apply {
                 description =
                     "Keeps BluetoothHub LAN discovery and HTTP control available"
@@ -520,7 +631,7 @@ class BluetoothHubService : Service() {
             val switchChannel = NotificationChannel(
                 SWITCH_CHANNEL_ID,
                 "Bluetooth switch requests",
-                NotificationManager.IMPORTANCE_DEFAULT
+                NotificationManager.IMPORTANCE_HIGH
             ).apply {
                 description =
                     "Alerts when Windows requests a Bluetooth device switch"
