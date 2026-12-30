@@ -24,8 +24,16 @@ import androidx.core.content.ContextCompat
 import kira.solution.bluetoothhub.MainActivity
 import kira.solution.bluetoothhub.R
 import kira.solution.bluetoothhub.bluetooth.BluetoothController
+import kira.solution.bluetoothhub.bluetooth.BluetoothStatusResult
+import kira.solution.bluetoothhub.data.SelectedDeviceRepository
 import kira.solution.bluetoothhub.network.LanHttpServer
 import kira.solution.bluetoothhub.network.UdpDiscoveryServer
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 
 class BluetoothHubService : Service() {
 
@@ -58,6 +66,7 @@ class BluetoothHubService : Service() {
 
     private val binder = LocalBinder()
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private val requestStateListener =
         SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
@@ -70,6 +79,7 @@ class BluetoothHubService : Service() {
         }
 
     private lateinit var bluetoothController: BluetoothController
+    private lateinit var selectedDeviceRepository: SelectedDeviceRepository
     private var httpServer: LanHttpServer? = null
     private var udpDiscoveryServer: UdpDiscoveryServer? = null
 
@@ -88,6 +98,7 @@ class BluetoothHubService : Service() {
 
         createNotificationChannel()
         bluetoothController = BluetoothController(applicationContext)
+        selectedDeviceRepository = SelectedDeviceRepository(applicationContext)
         getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
             .registerOnSharedPreferenceChangeListener(requestStateListener)
 
@@ -206,7 +217,7 @@ class BluetoothHubService : Service() {
                     requestSonyConnect()
                 },
                 onBluetoothStatusRequested = { callback ->
-                    bluetoothController.getTargetDeviceStatus(callback)
+                    getSelectedDeviceStatus(callback)
                 }
             )
         }
@@ -233,6 +244,52 @@ class BluetoothHubService : Service() {
 
     fun loadDevices(callback: (List<kira.solution.bluetoothhub.bluetooth.BluetoothDeviceInfo>) -> Unit) {
         bluetoothController.loadDevices(callback)
+    }
+
+    /**
+     * Resolves the current Global Selected Device from DataStore, then reads
+     * its A2DP/HFP state using its MAC address. No Sony-specific lookup is used.
+     */
+    fun getSelectedDeviceStatus(callback: (BluetoothStatusResult) -> Unit) {
+        serviceScope.launch {
+            val selectedDevice = try {
+                selectedDeviceRepository.selectedDevice.first()
+            } catch (e: Exception) {
+                Log.e(TAG, "Unable to read selected Bluetooth device", e)
+                mainHandler.post {
+                    callback(
+                        BluetoothStatusResult(
+                            available = false,
+                            error = "Unable to read selected Bluetooth device: ${e.message}"
+                        )
+                    )
+                }
+                return@launch
+            }
+
+            mainHandler.post {
+                if (selectedDevice == null) {
+                    callback(
+                        BluetoothStatusResult(
+                            available = true,
+                            selected = false,
+                            error = "No Bluetooth audio device selected"
+                        )
+                    )
+                    return@post
+                }
+
+                bluetoothController.getDeviceStatus(selectedDevice.address) { result ->
+                    callback(
+                        result.copy(
+                            selected = true,
+                            selectedDeviceName = selectedDevice.name,
+                            selectedDeviceAddress = selectedDevice.address
+                        )
+                    )
+                }
+            }
+        }
     }
 
     fun requestSonyDisconnect() {
@@ -556,6 +613,8 @@ class BluetoothHubService : Service() {
         getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
             .unregisterOnSharedPreferenceChangeListener(requestStateListener)
         stopNetworkServers()
+
+        serviceScope.cancel()
 
         if (::bluetoothController.isInitialized) {
             bluetoothController.close()

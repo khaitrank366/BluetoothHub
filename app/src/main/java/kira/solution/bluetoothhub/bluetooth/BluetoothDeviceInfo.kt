@@ -28,5 +28,8 @@ data class BluetoothDeviceInfo(
 data class BluetoothStatusResult(
     val available: Boolean,
     val device: BluetoothDeviceInfo? = null,
-    val error: String? = null
+    val error: String? = null,
+    val selected: Boolean = false,
+    val selectedDeviceName: String? = null,
+    val selectedDeviceAddress: String? = null
 )

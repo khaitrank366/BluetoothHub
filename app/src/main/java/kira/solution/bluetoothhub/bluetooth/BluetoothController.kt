@@ -281,9 +281,26 @@ class BluetoothController(
         }
     }
 
-    fun getTargetDeviceStatus(
+    /**
+     * Reads connection state for one exact bonded Bluetooth device.
+     * The MAC address is the stable identity; the device name is display-only.
+     */
+    fun getDeviceStatus(
+        address: String,
         callback: (BluetoothStatusResult) -> Unit
     ) {
+        val normalizedAddress = address.trim()
+
+        if (!BluetoothAdapter.checkBluetoothAddress(normalizedAddress)) {
+            callback(
+                BluetoothStatusResult(
+                    available = false,
+                    error = "Invalid Bluetooth MAC address"
+                )
+            )
+            return
+        }
+
         ensureAudioProfiles { error ->
             if (error != null) {
                 callback(
@@ -310,10 +327,7 @@ class BluetoothController(
 
                 val target = bluetoothAdapter.bondedDevices
                     .firstOrNull { device ->
-                        (device.name ?: "").contains(
-                            "WH-XB700",
-                            ignoreCase = true
-                        )
+                        device.address.equals(normalizedAddress, ignoreCase = true)
                     }
 
                 if (target == null) {
@@ -332,12 +346,12 @@ class BluetoothController(
 
                 val a2dpConnected =
                     profiles.first?.connectedDevices
-                        ?.any { it.address == target.address }
+                        ?.any { it.address.equals(normalizedAddress, ignoreCase = true) }
                         ?: false
 
                 val headsetConnected =
                     profiles.second?.connectedDevices
-                        ?.any { it.address == target.address }
+                        ?.any { it.address.equals(normalizedAddress, ignoreCase = true) }
                         ?: false
 
                 val result = BluetoothDeviceInfo(
@@ -346,7 +360,11 @@ class BluetoothController(
                     bondState = target.bondState,
                     isA2dpConnected = a2dpConnected,
                     isHeadsetConnected = headsetConnected,
-                    isAudioDevice = true
+                    isAudioDevice =
+                        target.bluetoothClass?.majorDeviceClass ==
+                            BluetoothClass.Device.Major.AUDIO_VIDEO ||
+                            a2dpConnected ||
+                            headsetConnected
                 )
 
                 callback(
@@ -355,6 +373,62 @@ class BluetoothController(
                         device = result
                     )
                 )
+            } catch (_: SecurityException) {
+                callback(
+                    BluetoothStatusResult(
+                        available = false,
+                        error = "Bluetooth permission denied"
+                    )
+                )
+            }
+        }
+    }
+
+    /**
+     * Backward-compatible helper for the original WH-XB700 integration.
+     * New code must use getDeviceStatus(address).
+     */
+    @Deprecated("Use getDeviceStatus(address, callback)")
+    fun getTargetDeviceStatus(
+        callback: (BluetoothStatusResult) -> Unit
+    ) {
+        if (!hasBluetoothPermission()) {
+            callback(
+                BluetoothStatusResult(
+                    available = false,
+                    error = "Bluetooth permission denied"
+                )
+            )
+            return
+        }
+
+        ensureAudioProfiles { error ->
+            if (error != null) {
+                callback(
+                    BluetoothStatusResult(
+                        available = false,
+                        error = error
+                    )
+                )
+                return@ensureAudioProfiles
+            }
+
+            try {
+                val target = adapter?.bondedDevices
+                    ?.firstOrNull { device ->
+                        (device.name ?: "").contains("WH-XB700", ignoreCase = true)
+                    }
+
+                if (target == null) {
+                    callback(
+                        BluetoothStatusResult(
+                            available = true,
+                            device = null
+                        )
+                    )
+                } else {
+                    getDeviceStatus(target.address, callback)
+                }
             } catch (_: SecurityException) {
                 callback(
                     BluetoothStatusResult(
