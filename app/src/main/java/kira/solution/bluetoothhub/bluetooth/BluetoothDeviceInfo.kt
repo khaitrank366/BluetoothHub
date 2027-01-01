@@ -41,3 +41,9 @@ data class BluetoothActionRequestResult(
     val selectedDeviceAddress: String? = null,
     val httpStatusCode: Int = 202
 )
+
+data class BluetoothDevicesResult(
+    val available: Boolean,
+    val devices: List<BluetoothDeviceInfo> = emptyList(),
+    val error: String? = null
+)

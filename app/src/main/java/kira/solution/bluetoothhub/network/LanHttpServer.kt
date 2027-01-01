@@ -6,7 +6,9 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import kira.solution.bluetoothhub.bluetooth.BluetoothActionRequestResult
+import kira.solution.bluetoothhub.bluetooth.BluetoothDevicesResult
 import kira.solution.bluetoothhub.bluetooth.BluetoothStatusResult
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.InputStreamReader
@@ -47,6 +49,35 @@ class LanHttpServer(
             BluetoothStatusResult(
                 available = false,
                 error = "Bluetooth status callback not configured"
+            )
+        )
+    },
+    private val onBluetoothDevicesRequested:
+        ((BluetoothDevicesResult) -> Unit) -> Unit = { callback ->
+        callback(
+            BluetoothDevicesResult(
+                available = false,
+                error = "Bluetooth devices callback not configured"
+            )
+        )
+    },
+    private val onDeviceDisconnectRequested:
+        (String, (BluetoothActionRequestResult) -> Unit) -> Unit = { _, callback ->
+        callback(
+            BluetoothActionRequestResult(
+                accepted = false,
+                message = "Device disconnect callback not configured",
+                httpStatusCode = 503
+            )
+        )
+    },
+    private val onDeviceConnectRequested:
+        (String, (BluetoothActionRequestResult) -> Unit) -> Unit = { _, callback ->
+        callback(
+            BluetoothActionRequestResult(
+                accepted = false,
+                message = "Device connect callback not configured",
+                httpStatusCode = 503
             )
         )
     }
@@ -190,6 +221,10 @@ class LanHttpServer(
         Log.d(TAG, "Request method: $method")
         Log.d(TAG, "Request path: $path")
 
+        val deviceActionMatch = path?.let {
+            Regex("^/api/v1/bluetooth/devices/([^/]+)/(connect|disconnect)$").matchEntire(it)
+        }
+
         val (statusCode, statusText, body) = when {
 
             // Health
@@ -198,6 +233,23 @@ class LanHttpServer(
                 "OK",
                 """{"app":"BluetoothHub","status":"running","device":"${Build.MODEL}","version":"0.5.0"}"""
             )
+
+            // Paired Bluetooth audio devices and their current connection states.
+            method == "GET" && path == "/api/v1/bluetooth/devices" ->
+                getBluetoothDevicesResponse()
+
+            // Address-targeted action. MAC address is resolved and validated by the service.
+            method == "POST" && deviceActionMatch != null -> {
+                val address = deviceActionMatch.groupValues[1]
+                val action = deviceActionMatch.groupValues[2]
+                getBluetoothActionResponse(action) { callback ->
+                    if (action == "connect") {
+                        onDeviceConnectRequested(address, callback)
+                    } else {
+                        onDeviceDisconnectRequested(address, callback)
+                    }
+                }
+            }
 
             // Disconnect
             method == "POST" &&
@@ -223,6 +275,8 @@ class LanHttpServer(
             }
 
             // Wrong HTTP method
+            path == "/api/v1/bluetooth/devices" ||
+                    deviceActionMatch != null ||
             path == "/api/v1/bluetooth/disconnect" ||
                     path == "/api/v1/bluetooth/connect" ||
                     path == "/api/v1/bluetooth/status" -> Triple(
@@ -335,12 +389,97 @@ class LanHttpServer(
             .put("message", result.message)
             .put("selectedDeviceName", result.selectedDeviceName ?: JSONObject.NULL)
             .put("selectedDeviceAddress", result.selectedDeviceAddress ?: JSONObject.NULL)
+            .put("deviceName", result.selectedDeviceName ?: JSONObject.NULL)
+            .put("deviceAddress", result.selectedDeviceAddress ?: JSONObject.NULL)
 
         return Triple(
             result.httpStatusCode,
             statusText,
             json.toString()
         )
+    }
+
+    private fun getBluetoothDevicesResponse(): Triple<Int, String, String> {
+        val latch = CountDownLatch(1)
+        val resultRef = AtomicReference<BluetoothDevicesResult?>(null)
+        val errorRef = AtomicReference<String?>(null)
+
+        val posted = mainHandler.post {
+            try {
+                onBluetoothDevicesRequested { result ->
+                    resultRef.set(result)
+                    latch.countDown()
+                }
+            } catch (e: Exception) {
+                errorRef.set(e.message ?: "Unknown error")
+                latch.countDown()
+            }
+        }
+
+        if (!posted) {
+            return Triple(
+                503,
+                "Service Unavailable",
+                """{"error":"Unable to request Bluetooth devices"}"""
+            )
+        }
+
+        val completed = try {
+            latch.await(8, TimeUnit.SECONDS)
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        }
+
+        if (!completed) {
+            return Triple(
+                504,
+                "Gateway Timeout",
+                """{"error":"Bluetooth devices request timeout"}"""
+            )
+        }
+
+        errorRef.get()?.let { error ->
+            return Triple(
+                503,
+                "Service Unavailable",
+                JSONObject().put("error", error).toString()
+            )
+        }
+
+        val result = resultRef.get()
+        if (result == null || !result.available) {
+            return Triple(
+                503,
+                "Service Unavailable",
+                JSONObject()
+                    .put("available", false)
+                    .put("error", result?.error ?: "Bluetooth unavailable")
+                    .toString()
+            )
+        }
+
+        val devicesJson = JSONArray()
+        result.devices.forEach { device ->
+            devicesJson.put(
+                JSONObject()
+                    .put("name", device.name)
+                    .put("address", device.address)
+                    .put("bonded", device.bondState == 12)
+                    .put("bondState", device.bondStateLabel)
+                    .put("a2dpConnected", device.isA2dpConnected)
+                    .put("headsetConnected", device.isHeadsetConnected)
+                    .put("connected", device.isConnected)
+                    .put("isAudioDevice", device.isAudioDevice)
+            )
+        }
+
+        val json = JSONObject()
+            .put("available", true)
+            .put("count", result.devices.size)
+            .put("devices", devicesJson)
+
+        return Triple(200, "OK", json.toString())
     }
 
     private fun getBluetoothStatusResponse():

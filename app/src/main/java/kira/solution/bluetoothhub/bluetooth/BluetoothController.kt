@@ -282,6 +282,30 @@ class BluetoothController(
     }
 
     /**
+     * Returns all paired Bluetooth audio devices with their current A2DP/HFP
+     * connection states. The caller can use the MAC address as the device ID.
+     */
+    fun getPairedAudioDevices(
+        callback: (List<BluetoothDeviceInfo>, String?) -> Unit
+    ) {
+        ensureAudioProfiles { error ->
+            if (error != null) {
+                callback(emptyList(), error)
+                return@ensureAudioProfiles
+            }
+
+            try {
+                val devices = readPairedDevices().filter {
+                    it.isAudioDevice && it.bondState == 12
+                }
+                callback(devices, null)
+            } catch (_: SecurityException) {
+                callback(emptyList(), "Bluetooth permission denied")
+            }
+        }
+    }
+
+    /**
      * Returns true when the exact address is paired, false when it is not,
      * and null when Bluetooth is disabled/unavailable or permission is missing.
      * This avoids waiting for A2DP/HFP profile proxies just to validate a request.

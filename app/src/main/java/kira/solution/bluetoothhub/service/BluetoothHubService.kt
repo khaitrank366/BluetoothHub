@@ -25,6 +25,7 @@ import kira.solution.bluetoothhub.MainActivity
 import kira.solution.bluetoothhub.R
 import kira.solution.bluetoothhub.bluetooth.BluetoothActionRequestResult
 import kira.solution.bluetoothhub.bluetooth.BluetoothController
+import kira.solution.bluetoothhub.bluetooth.BluetoothDevicesResult
 import kira.solution.bluetoothhub.bluetooth.BluetoothStatusResult
 import kira.solution.bluetoothhub.data.SelectedDeviceRepository
 import kira.solution.bluetoothhub.network.LanHttpServer
@@ -221,6 +222,15 @@ class BluetoothHubService : Service() {
                 },
                 onBluetoothStatusRequested = { callback ->
                     getSelectedDeviceStatus(callback)
+                },
+                onBluetoothDevicesRequested = { callback ->
+                    getPairedAudioDevices(callback)
+                },
+                onDeviceDisconnectRequested = { address, callback ->
+                    requestDeviceDisconnect(address, callback)
+                },
+                onDeviceConnectRequested = { address, callback ->
+                    requestDeviceConnect(address, callback)
                 }
             )
         }
@@ -247,6 +257,20 @@ class BluetoothHubService : Service() {
 
     fun loadDevices(callback: (List<kira.solution.bluetoothhub.bluetooth.BluetoothDeviceInfo>) -> Unit) {
         bluetoothController.loadDevices(callback)
+    }
+
+    fun getPairedAudioDevices(callback: (BluetoothDevicesResult) -> Unit) {
+        bluetoothController.getPairedAudioDevices { devices, error ->
+            mainHandler.post {
+                callback(
+                    BluetoothDevicesResult(
+                        available = error == null,
+                        devices = devices,
+                        error = error
+                    )
+                )
+            }
+        }
     }
 
     /**
@@ -436,6 +460,154 @@ class BluetoothHubService : Service() {
                 }
             }
         }
+    }
+
+    fun requestDeviceDisconnect(
+        address: String,
+        callback: (BluetoothActionRequestResult) -> Unit = {}
+    ) {
+        requestDeviceAction("disconnect", address, callback)
+    }
+
+    fun requestDeviceConnect(
+        address: String,
+        callback: (BluetoothActionRequestResult) -> Unit = {}
+    ) {
+        requestDeviceAction("connect", address, callback)
+    }
+
+    /**
+     * Executes an action against an explicitly addressed paired audio device.
+     * The target name is resolved from Android's bonded-device list; callers
+     * cannot supply a display name that redirects the Accessibility action.
+     */
+    private fun requestDeviceAction(
+        action: String,
+        address: String,
+        callback: (BluetoothActionRequestResult) -> Unit
+    ) {
+        val normalizedAddress = address.trim()
+        if (!android.bluetooth.BluetoothAdapter.checkBluetoothAddress(normalizedAddress)) {
+            callback(
+                BluetoothActionRequestResult(
+                    accepted = false,
+                    message = "Invalid Bluetooth MAC address",
+                    httpStatusCode = 400
+                )
+            )
+            return
+        }
+
+        bluetoothController.getDeviceStatus(normalizedAddress) { status ->
+            if (!status.available) {
+                mainHandler.post {
+                    callback(
+                        BluetoothActionRequestResult(
+                            accepted = false,
+                            message = status.error ?: "Bluetooth is unavailable",
+                            selectedDeviceAddress = normalizedAddress,
+                            httpStatusCode = 503
+                        )
+                    )
+                }
+                return@getDeviceStatus
+            }
+
+            val device = status.device
+            if (device == null || device.bondState != 12) {
+                mainHandler.post {
+                    callback(
+                        BluetoothActionRequestResult(
+                            accepted = false,
+                            message = "Device is not currently paired with this phone",
+                            selectedDeviceAddress = normalizedAddress,
+                            httpStatusCode = 409
+                        )
+                    )
+                }
+                return@getDeviceStatus
+            }
+
+            if (!device.isAudioDevice) {
+                mainHandler.post {
+                    callback(
+                        BluetoothActionRequestResult(
+                            accepted = false,
+                            message = "Target is not recognized as a Bluetooth audio device",
+                            selectedDeviceName = device.name,
+                            selectedDeviceAddress = device.address,
+                            httpStatusCode = 409
+                        )
+                    )
+                }
+                return@getDeviceStatus
+            }
+
+            mainHandler.post {
+                queueDeviceAction(action, device.name, device.address, callback)
+            }
+        }
+    }
+
+    private fun queueDeviceAction(
+        action: String,
+        deviceName: String,
+        deviceAddress: String,
+        callback: (BluetoothActionRequestResult) -> Unit
+    ) {
+        if (action != "connect" && action != "disconnect") {
+            callback(
+                BluetoothActionRequestResult(
+                    accepted = false,
+                    message = "Unsupported Bluetooth action",
+                    httpStatusCode = 400
+                )
+            )
+            return
+        }
+
+        val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+        val requestedAt = System.currentTimeMillis()
+        val editor = prefs.edit()
+            .putString(KEY_TARGET_DEVICE_NAME, deviceName)
+            .putString(KEY_TARGET_DEVICE_ADDRESS, deviceAddress)
+
+        when (action) {
+            "connect" -> editor
+                .putBoolean(KEY_DISCONNECT_REQUESTED, false)
+                .putBoolean(KEY_CONNECT_REQUESTED, true)
+                .putLong(KEY_CONNECT_REQUESTED_AT, requestedAt)
+
+            "disconnect" -> editor
+                .putBoolean(KEY_CONNECT_REQUESTED, false)
+                .putBoolean(KEY_DISCONNECT_REQUESTED, true)
+                .putLong(KEY_DISCONNECT_REQUESTED_AT, requestedAt)
+        }
+
+        editor.apply()
+
+        Log.i(
+            TAG,
+            "Device $action requested: $deviceName ($deviceAddress)"
+        )
+
+        if (openBluetoothSettingsIfActivityVisible()) {
+            cancelBluetoothSwitchNotification()
+        } else {
+            postBluetoothSwitchNotification(action, deviceName)
+        }
+
+        updateForegroundNotification()
+
+        callback(
+            BluetoothActionRequestResult(
+                accepted = true,
+                message = "${action.replaceFirstChar { it.uppercase() }} request queued",
+                selectedDeviceName = deviceName,
+                selectedDeviceAddress = deviceAddress,
+                httpStatusCode = 202
+            )
+        )
     }
 
     private fun openBluetoothSettingsIfActivityVisible(): Boolean {
