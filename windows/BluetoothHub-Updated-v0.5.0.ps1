@@ -2,7 +2,7 @@
 # Two-way switching: btaudio on Windows + HTTP/Accessibility on Android.
 
 param(
-    [ValidateSet("Discover", "Health", "Disconnect", "Connect", "DisconnectWindows", "ConnectPhone", "SwitchToLaptop", "SwitchToPhone", "Toggle")]
+    [ValidateSet("Discover", "Health", "Status", "Disconnect", "Connect", "DisconnectWindows", "ConnectPhone", "SwitchToLaptop", "SwitchToPhone", "Toggle")]
     [string]$Action = "Health",
 
     [string]$BtaudioPath = "C:\Tools\btaudio\btaudio.exe"
@@ -345,6 +345,260 @@ function Get-BluetoothHubStatus($Hub) {
         -Uri $uri `
         -Method GET `
         -TimeoutSec 5
+}
+
+function ConvertTo-BluetoothMac {
+
+    param(
+        [AllowNull()]
+        [string]$Address
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Address)) {
+        return $null
+    }
+
+    $hex = ($Address -replace '[^0-9A-Fa-f]', '').ToUpperInvariant()
+
+    if ($hex -notmatch '^[0-9A-F]{12}$') {
+        return $null
+    }
+
+    $octets = @(
+        for ($index = 0; $index -lt 12; $index += 2) {
+            $hex.Substring($index, 2)
+        }
+    )
+
+    return ($octets -join ':')
+}
+
+function ConvertTo-BluetoothNameKey {
+
+    param(
+        [AllowNull()]
+        [string]$Name
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Name)) {
+        return ''
+    }
+
+    $value = ($Name.Trim() -replace '\s+', ' ')
+    $value = $value -replace '^(?i)LE_', ''
+
+    return $value.ToUpperInvariant()
+}
+
+function Get-WindowsBluetoothPnPInventory {
+
+    $devices = @(
+        Get-PnpDevice -Class Bluetooth -ErrorAction Stop
+    )
+
+    $records = @(
+        foreach ($device in $devices) {
+
+            $instanceId = [string]$device.InstanceId
+
+            if ($instanceId -match '^(?:BTHENUM|BTHLE)\\DEV_([0-9A-F]{12})\\') {
+
+                $rawMac = $Matches[1]
+                $mac = ConvertTo-BluetoothMac -Address $rawMac
+
+                if ($mac) {
+                    [PSCustomObject]@{
+                        MAC        = $mac
+                        Name       = ([string]$device.FriendlyName).Trim()
+                        PnPStatus  = [string]$device.Status
+                        InstanceId = $instanceId
+                    }
+                }
+            }
+        }
+    )
+
+    if ($records.Count -eq 0) {
+        throw "Windows Bluetooth PnP did not expose any BTHENUM/BTHLE device MAC addresses."
+    }
+
+    return @(
+        $records |
+        Group-Object -Property MAC |
+        ForEach-Object {
+
+            $names = @(
+                $_.Group |
+                ForEach-Object { $_.Name } |
+                Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
+                Sort-Object -Unique
+            )
+
+            [PSCustomObject]@{
+                MAC           = $_.Name
+                Names         = $names
+                PnPNodeCount  = $_.Count
+                InstanceIds   = @($_.Group | ForEach-Object { $_.InstanceId })
+            }
+        }
+    )
+}
+
+function Get-BtaudioInventory {
+
+    $result = Invoke-BtaudioCommand -Arguments @("list") -Quiet
+
+    if ($result.ExitCode -ne 0) {
+        throw (
+            "btaudio list failed with exit code {0}. Output: {1}" -f
+            $result.ExitCode,
+            $result.Output
+        )
+    }
+
+    $rows = @(
+        foreach ($line in ($result.Output -split '\r?\n')) {
+
+            if ($line -match '^\s*(?<Name>.+?)\s{2,}(?<Status>Connected|Disconnected)\s{2,}(?<Type>\S+)\s*$') {
+
+                [PSCustomObject]@{
+                    Name    = $Matches['Name'].Trim()
+                    Status  = $Matches['Status']
+                    Type    = $Matches['Type']
+                    RawLine = $line.Trim()
+                }
+            }
+        }
+    )
+
+    if ($rows.Count -eq 0) {
+        throw "btaudio list returned no recognizable device rows. Output: $($result.Output)"
+    }
+
+    return $rows
+}
+
+function Resolve-SelectedBluetoothDevice {
+
+    param(
+        [Parameter(Mandatory = $true)]
+        $Hub
+    )
+
+    # Android Global Selected Device is the source of truth for which
+    # physical Bluetooth device this resolver must identify.
+    $phoneStatus = Get-BluetoothHubStatus -Hub $Hub
+
+    if (-not [bool]$phoneStatus.available) {
+        throw "Bluetooth is unavailable on Fold3."
+    }
+
+    if (-not [bool]$phoneStatus.selected) {
+        throw "No Global Selected Device is configured on Fold3."
+    }
+
+    if (-not [bool]$phoneStatus.found) {
+        throw "The Global Selected Device was not found in Fold3 Bluetooth inventory."
+    }
+
+    if (-not [bool]$phoneStatus.bonded) {
+        throw "The Global Selected Device is not bonded on Fold3."
+    }
+
+    $mac = ConvertTo-BluetoothMac -Address ([string]$phoneStatus.selectedDeviceAddress)
+
+    if (-not $mac) {
+        throw "Fold3 returned an invalid or empty selectedDeviceAddress."
+    }
+
+    # PnP may expose several devnodes (LE, Classic, AVRCP, profiles) for one
+    # physical device. Group by MAC before resolving the audio endpoint.
+    $pnpInventory = @(Get-WindowsBluetoothPnPInventory)
+    $pnpMatches = @(
+        $pnpInventory |
+        Where-Object { $_.MAC -eq $mac }
+    )
+
+    if ($pnpMatches.Count -eq 0) {
+        throw "Selected device MAC $mac was not found in Windows Bluetooth PnP inventory."
+    }
+
+    if ($pnpMatches.Count -gt 1) {
+        throw "Windows PnP returned multiple grouped records for MAC $mac. Resolution is ambiguous."
+    }
+
+    $pnpNameKeys = @(
+        $pnpMatches[0].Names |
+        ForEach-Object { ConvertTo-BluetoothNameKey -Name $_ } |
+        Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
+        Sort-Object -Unique
+    )
+
+    if ($pnpNameKeys.Count -eq 0) {
+        throw "Windows PnP found MAC $mac but did not provide a usable FriendlyName."
+    }
+
+    # btaudio is the authoritative source for Windows connection state.
+    # Its names are joined to PnP names only after the exact MAC match.
+    $windowsInventory = @(Get-BtaudioInventory)
+    $windowsMatches = @(
+        $windowsInventory |
+        Where-Object {
+            $_.Type -ieq 'Audio' -and
+            $pnpNameKeys -contains (ConvertTo-BluetoothNameKey -Name $_.Name)
+        }
+    )
+
+    if ($windowsMatches.Count -eq 0) {
+        throw (
+            "PnP resolved MAC {0} to [{1}], but btaudio has no matching Audio row." -f
+            $mac,
+            ($pnpMatches[0].Names -join ' | ')
+        )
+    }
+
+    if ($windowsMatches.Count -gt 1) {
+        $candidateNames = ($windowsMatches | ForEach-Object { $_.Name } | Sort-Object -Unique) -join ' | '
+        throw "MAC $mac matched multiple btaudio Audio rows [$candidateNames]. Resolution is ambiguous."
+    }
+
+    $windowsDevice = $windowsMatches[0]
+    $androidConnected = (
+        [bool]$phoneStatus.a2dpConnected -or
+        [bool]$phoneStatus.headsetConnected -or
+        ([string]$phoneStatus.status -ieq 'CONNECTED')
+    )
+    $windowsConnected = ([string]$windowsDevice.Status -ieq 'Connected')
+
+    if ($windowsConnected -and $androidConnected) {
+        $activeEndpoint = 'BOTH_CONNECTED'
+    }
+    elseif ($windowsConnected) {
+        $activeEndpoint = 'WINDOWS_ONLY'
+    }
+    elseif ($androidConnected) {
+        $activeEndpoint = 'ANDROID_ONLY'
+    }
+    else {
+        $activeEndpoint = 'NEITHER_CONNECTED'
+    }
+
+    return [PSCustomObject]@{
+        Resolution            = 'EXACT_MAC'
+        MAC                   = $mac
+        AndroidDeviceName     = [string]$phoneStatus.selectedDeviceName
+        AndroidBonded         = [bool]$phoneStatus.bonded
+        AndroidStatus         = [string]$phoneStatus.status
+        AndroidA2dpConnected  = [bool]$phoneStatus.a2dpConnected
+        AndroidHfpConnected   = [bool]$phoneStatus.headsetConnected
+        AndroidConnected      = $androidConnected
+        WindowsDeviceName     = [string]$windowsDevice.Name
+        WindowsStatus         = [string]$windowsDevice.Status
+        WindowsConnected      = $windowsConnected
+        WindowsPnPNames       = ($pnpMatches[0].Names -join ' | ')
+        WindowsPnPNodeCount   = [int]$pnpMatches[0].PnPNodeCount
+        ActiveEndpoint        = $activeEndpoint
+    }
 }
 
 function Test-BluetoothHubDisconnected($Hub) {
@@ -1190,6 +1444,21 @@ try {
             if (-not (Test-BluetoothHubHealth $hub)) {
                 exit 1
             }
+        }
+
+        "Status" {
+
+            $hub = Find-BluetoothHub
+
+            if (-not (Test-BluetoothHubHealth $hub)) {
+                exit 1
+            }
+
+            Write-Host ""
+            Write-Host "=== MAC-FIRST DEVICE RESOLUTION ===" -ForegroundColor Cyan
+
+            $resolved = Resolve-SelectedBluetoothDevice -Hub $hub
+            $resolved | Format-List | Out-Host
         }
 
         "Disconnect" {
